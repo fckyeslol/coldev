@@ -1527,6 +1527,131 @@ def get_weather_for_game(home_team: str, commence_iso: str | None = None) -> dic
     return result
 
 
+def get_weather_for_game_google(home_team: str, commence_iso: str | None = None) -> dict | None:
+    """
+    Clima a la hora del partido usando la Google Weather API (clave en config).
+    Retorna el mismo formato que get_weather_for_game() para que sean intercambiables.
+    Solo para estadios al aire libre.
+    """
+    api_key = config.GOOGLE_WEATHER_API_KEY
+    if not api_key:
+        return None
+
+    info = STADIUM_INFO.get(home_team)
+    if not info or not info.get("open_air"):
+        return None
+
+    cache      = _load_daily_cache()
+    cache_key  = f"gweather_{home_team}_{date.today()}_{datetime.now().hour}"
+    if cache_key in cache:
+        return cache[cache_key]
+
+    lat, lon = info["lat"], info["lon"]
+    result   = None
+
+    # Determinar horas de forecast necesarias (0 = clima actual)
+    hours_out = 0
+    if commence_iso:
+        try:
+            from datetime import timezone as _tz
+            game_dt  = datetime.fromisoformat(commence_iso.replace("Z", "+00:00"))
+            hours_out = max(0, int((game_dt - datetime.now(_tz.utc)).total_seconds() / 3600))
+        except (ValueError, TypeError):
+            hours_out = 0
+
+    try:
+        if hours_out > 1:
+            # Forecast horario: usamos el endpoint forecastHours
+            r = requests.post(
+                "https://weather.googleapis.com/v1/forecast/hours:lookup",
+                params={"key": api_key},
+                json={
+                    "location": {"latitude": lat, "longitude": lon},
+                    "hours":    min(hours_out + 2, 120),
+                },
+                timeout=10,
+            )
+            r.raise_for_status()
+            data = r.json()
+            forecasts = data.get("forecastHours", [])
+            if forecasts:
+                # Tomar el bloque más cercano a la hora del juego
+                target = forecasts[min(hours_out, len(forecasts) - 1)]
+                temp_f      = target.get("temperature", {}).get("degrees", 72.0)
+                wind_kph    = target.get("wind", {}).get("speed", {}).get("value", 0.0)
+                wind_mph    = wind_kph * 0.621371
+                wind_deg    = target.get("wind", {}).get("direction", {}).get("degrees", 0)
+                description = target.get("weatherCondition", {}).get("description", {}).get("text", "")
+                pop         = target.get("precipitationProbability", {}).get("percent", 0) / 100.0
+                result = {
+                    "temp_f":         round(float(temp_f), 1),
+                    "feels_like_f":   round(float(temp_f), 1),
+                    "wind_speed_mph": round(float(wind_mph), 1),
+                    "wind_deg":       int(wind_deg),
+                    "description":    str(description),
+                    "pop":            round(float(pop), 2),
+                    "cf_bearing":     info["cf_bearing"],
+                    "open_air":       True,
+                    "is_forecast":    True,
+                }
+        else:
+            # Clima actual: endpoint currentConditions
+            r = requests.post(
+                "https://weather.googleapis.com/v1/currentConditions:lookup",
+                params={"key": api_key},
+                json={"location": {"latitude": lat, "longitude": lon}},
+                timeout=10,
+            )
+            r.raise_for_status()
+            data = r.json()
+            temp_f   = data.get("temperature", {}).get("degrees", 72.0)
+            wind_kph = data.get("wind", {}).get("speed", {}).get("value", 0.0)
+            wind_mph = wind_kph * 0.621371
+            wind_deg = data.get("wind", {}).get("direction", {}).get("degrees", 0)
+            description = data.get("weatherCondition", {}).get("description", {}).get("text", "")
+            result = {
+                "temp_f":         round(float(temp_f), 1),
+                "feels_like_f":   round(float(temp_f), 1),
+                "wind_speed_mph": round(float(wind_mph), 1),
+                "wind_deg":       int(wind_deg),
+                "description":    str(description),
+                "pop":            None,
+                "cf_bearing":     info["cf_bearing"],
+                "open_air":       True,
+                "is_forecast":    False,
+            }
+    except Exception as e:
+        print(f"  ⚠️  Google Weather error ({home_team}): {e}")
+        return None
+
+    cache[cache_key] = result
+    _save_daily_cache(cache)
+    return result
+
+
+def get_weather_best(home_team: str, commence_iso: str | None = None) -> dict | None:
+    """
+    Intenta Google Weather primero (si hay key), luego OpenWeatherMap.
+    """
+    if config.GOOGLE_WEATHER_API_KEY:
+        result = get_weather_for_game_google(home_team, commence_iso)
+        if result:
+            return result
+    return get_weather_for_game(home_team, commence_iso)
+
+
+def get_historical_weather_context(home_team: str, weather: dict | None) -> tuple[float, str]:
+    """
+    Ajuste de carreras basado en el historial del estadio bajo condiciones similares.
+    Llama a weather_history.get_weather_park_context() con fallback silencioso.
+    """
+    try:
+        from weather_history import get_weather_park_context
+        return get_weather_park_context(home_team, weather)
+    except Exception:
+        return 0.0, ""
+
+
 # ─── ÁRBITROS: TENDENCIAS DE ZONA ────────────────────────────────────────────
 #
 # Fuente: umpscorecards.com (API pública, sin key)
@@ -3184,9 +3309,12 @@ def get_todays_mlb_games() -> list[dict]:
             "away_rg_recent":  away_rg_recent,   # R/G reales últimos 28 días (más directo que OPS)
             "home_rg_recent":  home_rg_recent,
             "park_factor":     get_park_factor(home),
-            "weather":         (_weather := get_weather_for_game(home, commence_iso)),
+            "weather":         (_weather := get_weather_best(home, commence_iso)),
             # Riesgo de lluvia a la hora del juego (del forecast 3h) — gate del nicho
             "rain_pop":        (_weather or {}).get("pop"),
+            # Historial climático: cómo ha rendido este estadio en condiciones similares
+            "weather_hist_adj":  (_wh := get_historical_weather_context(home, _weather))[0],
+            "weather_hist_desc": _wh[1],
             "status":          status,
             # H2H: ajuste por historial pitcher vs equipo oponente
             # home_h2h_adj: ajuste para las carreras del equipo LOCAL (batea vs pitcher visitante)

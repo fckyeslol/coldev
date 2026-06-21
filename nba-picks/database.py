@@ -52,6 +52,29 @@ def setup():
             if col not in existing:
                 conn.execute(f"ALTER TABLE picks ADD COLUMN {col} {definition}")
 
+        # Tabla de historial climático MLB
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS weather_game_history (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                game_date   TEXT NOT NULL,
+                home_team   TEXT NOT NULL,
+                away_team   TEXT NOT NULL,
+                runs_home   INTEGER,
+                runs_away   INTEGER,
+                runs_total  INTEGER,
+                temp_f      REAL,
+                wind_mph    REAL,
+                wind_deg    INTEGER,
+                cf_bearing  INTEGER,
+                wind_comp   REAL,
+                temp_bucket TEXT,
+                wind_bucket TEXT,
+                season      INTEGER,
+                is_dome     INTEGER DEFAULT 0,
+                UNIQUE(game_date, home_team, away_team)
+            )
+        """)
+
         conn.commit()
 
 

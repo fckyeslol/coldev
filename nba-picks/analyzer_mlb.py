@@ -1011,11 +1011,18 @@ def analyze_game(game: dict, _agent_cfg: dict | None = None) -> list[dict]:
     # Blend 85% modelo (xFIP-driven) + 15% forma reciente (R/G real).
     # Ancla el mu en observaciones recientes para evitar overestimar en equipos fríos.
     # Si no hay dato reciente, usamos solo el modelo sin penalización.
+    # Ajuste histórico: cómo ha respondido este estadio a condiciones similares.
+    # Complementa el modelo físico de clima (temp/viento) con evidencia empírica.
+    weather_hist_adj  = game.get("weather_hist_adj", 0.0) or 0.0
+    weather_hist_desc = game.get("weather_hist_desc", "") or ""
+    # Peso conservador (0.40) para que el historial complemente sin dominar el modelo.
+    weather_hist_adj  = round(weather_hist_adj * 0.40, 2)
+
     if home_rg_recent and away_rg_recent:
         _rg_recent_total = home_rg_recent + away_rg_recent
-        mu_total = mu_base * 0.85 + _rg_recent_total * 0.15 + weather_adj + ump_run_adj
+        mu_total = mu_base * 0.85 + _rg_recent_total * 0.15 + weather_adj + weather_hist_adj + ump_run_adj
     else:
-        mu_total = mu_base + weather_adj + ump_run_adj
+        mu_total = mu_base + weather_adj + weather_hist_adj + ump_run_adj
 
     # Lluvia pronosticada a la hora del juego: delay probable = abridores fuera
     # temprano = más bullpen = más varianza. Con pop ≥ gate los props ya están
@@ -1282,8 +1289,8 @@ def analyze_game(game: dict, _agent_cfg: dict | None = None) -> list[dict]:
         ) + (
             # R/G reciente: ahora integrado en mu_total (blend 85%/15%)
             [f"Forma reciente (28d): {home_abbr} {home_rg_recent:.1f} | {away_abbr} {away_rg_recent:.1f} R/G "
-             f"→ mu blend {mu_base:.2f}→{mu_total - weather_adj:.2f} "
-             f"({(mu_total - weather_adj) - mu_base:+.2f} ajuste)"]
+             f"→ mu blend {mu_base:.2f}→{mu_total - weather_adj - weather_hist_adj:.2f} "
+             f"({(mu_total - weather_adj - weather_hist_adj) - mu_base:+.2f} ajuste)"]
             if home_rg_recent and away_rg_recent else []
         ) + (
             # Movimiento de línea: señal de mercado — confirma o advierte sobre el pick
@@ -1297,6 +1304,10 @@ def analyze_game(game: dict, _agent_cfg: dict | None = None) -> list[dict]:
                 [f"Clima: ajuste {weather_adj:+.2f} carr."]
                 if abs(weather_adj) >= 0.20 else []
             )
+        ) + (
+            # Historial climático: evidencia empírica del estadio en condiciones similares
+            [f"{weather_hist_desc} → ajuste {weather_hist_adj:+.2f} carr."]
+            if weather_hist_desc and abs(weather_hist_adj) >= 0.05 else []
         ) + (
             # Árbitro: solo cuando el ajuste es significativo (>= 0.10 carr.)
             [f"HP Ump: {hp_umpire} → {'apretado' if ump_run_adj > 0 else 'amplio'} ({ump_run_adj:+.2f} carr.)"]
@@ -1364,10 +1375,12 @@ def analyze_game(game: dict, _agent_cfg: dict | None = None) -> list[dict]:
             "away_lineup_used": away_lineup_used,
             "park_factor":      park_factor,
             "mu_base":          mu_base,
-            "weather_adj":      weather_adj,
-            "weather_desc":     weather_desc,
-            "ump_run_adj":      ump_run_adj,
-            "hp_umpire":        hp_umpire,
+            "weather_adj":       weather_adj,
+            "weather_desc":      weather_desc,
+            "weather_hist_adj":  weather_hist_adj,
+            "weather_hist_desc": weather_hist_desc,
+            "ump_run_adj":       ump_run_adj,
+            "hp_umpire":         hp_umpire,
         }
 
     # ── Consenso de señales: movimiento de línea ─────────────────────────────
