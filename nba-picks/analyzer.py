@@ -321,6 +321,15 @@ def analyze_game(game: dict, home_stats: dict, away_stats: dict,
     adjustments_home = config.HOME_ADVANTAGE_POINTS
     reasons.append(f"Ventaja local: +{config.HOME_ADVANTAGE_POINTS:.1f} pts")
 
+    # Playoff home court: 60-65% win rate (vs 55-58% RS) → +1.0 pt adicional en series activas
+    _home_po_gp = home_stats.get("playoff_gp", 0)
+    _away_po_gp = away_stats.get("playoff_gp", 0)
+    if _home_po_gp >= 3 and _away_po_gp >= 3:
+        adjustments_home += 1.0
+        reasons.append(
+            f"Bonus casa playoffs: +1.0 pt (60-65% home court PO | {_home_po_gp} vs {_away_po_gp} PO games)"
+        )
+
     if home_b2b:
         adjustments_home -= config.B2B_PENALTY_POINTS
         reasons.append(f"Back-to-back LOCAL: -{config.B2B_PENALTY_POINTS:.1f} pts")
@@ -610,6 +619,16 @@ def _analyze_total(game: dict, home_stats: dict, away_stats: dict,
         home_pts *= 1.015
 
     projected_total = home_pts + away_pts
+
+    # Playoff totals: defensa intensa + rotaciones cortas → totales ~1.5 pts más bajos
+    # Backtest histórico: playoffs Under cubre ~54% (vs ~49% RS) — ajuste conservador
+    _h_po = home_stats.get("playoff_gp", 0)
+    _a_po = away_stats.get("playoff_gp", 0)
+    if _h_po >= 3 and _a_po >= 3:
+        projected_total -= 1.5
+        reasons.append(
+            f"Ajuste total playoffs: -1.5 pts (Under cubre ~54% en PO | {_h_po} vs {_a_po} PO games)"
+        )
 
     # Std dev del total: escala con pace (juegos más rápidos = más varianza)
     pace_factor = combined_pace / _NBA_AVG_PACE

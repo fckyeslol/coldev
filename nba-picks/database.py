@@ -278,6 +278,46 @@ def get_pending_with_details() -> list[dict]:
     ]
 
 
+def get_team_road_trends(team_name: str, sport: str = "mlb", min_picks: int = 5) -> dict | None:
+    """
+    Tendencia del equipo en totales cuando juega de visita.
+    Busca picks resueltos donde el equipo aparece como visitante (formato 'team @').
+    Retorna {n, under_rate, avg_profit, note} o None si hay pocos datos.
+    """
+    pattern = f"{team_name} @%"
+    with get_conn() as conn:
+        rows = conn.execute("""
+            SELECT selection, result, profit_cop
+            FROM picks
+            WHERE sport = ?
+              AND bet_type = 'TOTAL'
+              AND game LIKE ?
+              AND result IN ('WIN', 'LOSS', 'PUSH')
+        """, (sport, pattern)).fetchall()
+
+    if len(rows) < min_picks:
+        return None
+
+    n_under_win  = sum(1 for r in rows if "Under" in r[0] and r[1] == "WIN")
+    n_over_win   = sum(1 for r in rows if "Over"  in r[0] and r[1] == "WIN")
+    n_under_pick = sum(1 for r in rows if "Under" in r[0])
+    n_over_pick  = sum(1 for r in rows if "Over"  in r[0])
+    total_profit = sum(r[2] or 0 for r in rows)
+    n            = len(rows)
+
+    under_rate = n_under_win / n_under_pick if n_under_pick > 0 else None
+    over_rate  = n_over_win  / n_over_pick  if n_over_pick  > 0 else None
+
+    return {
+        "n":            n,
+        "under_rate":   under_rate,
+        "over_rate":    over_rate,
+        "n_under_pick": n_under_pick,
+        "n_over_pick":  n_over_pick,
+        "total_profit": total_profit,
+    }
+
+
 def get_roi_summary() -> dict:
     """ROI real por tipo de apuesta."""
     with get_conn() as conn:

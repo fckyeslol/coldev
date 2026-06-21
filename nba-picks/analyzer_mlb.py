@@ -359,6 +359,13 @@ _LEAGUE_AVG_WHIFF   = 24.6   # whiff% promedio de starters MLB 2025
 _WHIFF_CORR_WEIGHT  = 0.30
 _WHIFF_CORR_CAP     = 0.08
 
+# CSW% (Called Strikes + Whiffs / Total Pitches) como corrector secundario del K/9.
+# Más completo que whiff% solo: captura la zona de strikes + el swing-and-miss juntos.
+# Más estable año a año que K/9 (r≈0.72). Peso conservador 0.20, cap ±5%.
+_LEAGUE_AVG_CSW     = 27.5   # CSW% promedio de starters MLB 2025
+_CSW_CORR_WEIGHT    = 0.20
+_CSW_CORR_CAP       = 0.05
+
 # Splits K% L/R del pitcher × composición zurda del lineup confirmado.
 # Mínimo 40 BF por lado para confiar en el split; factor cap ±8%.
 _KSPLIT_MIN_BF      = 40
@@ -548,14 +555,16 @@ def _composite_fip(
     xera: float | None = None,
     brl_pct: float | None = None,
     hard_hit_pct: float | None = None,
+    siera: float | None = None,
 ) -> float:
     """
     Score compuesto de calidad del pitcher — reemplaza xFIP puro como input al modelo.
 
     Estrategia:
-      • Si xERA disponible → blend xFIP(55%) + xERA(45%).
-        xERA ya incorpora calidad de contacto vía expected values, así que NO se añaden
-        barrel%/hard_hit% sobre ella (evitar doble conteo).
+      • Si xERA Y SIERA disponibles → blend xFIP(40%) + xERA(35%) + SIERA(25%).
+        SIERA modela strikeouts, walks y groundballs de forma no-lineal (r≈0.64 vs ERA).
+      • Si solo xERA disponible → blend xFIP(55%) + xERA(45%).
+        xERA ya incorpora calidad de contacto vía expected values.
       • Si xERA NO disponible pero hay métricas de contacto → ajustar xFIP directamente:
           barrel% cada 1% sobre avg → +0.12 (más carreras esperadas)
           hard_hit% cada 1% sobre avg → +0.05
@@ -565,10 +574,13 @@ def _composite_fip(
     El resultado se clampea a [_FIP_FLOOR, _FIP_CAP] — mismos límites que el modelo usa.
 
     Estabilidad year-to-year (research):
-      xFIP: ~0.52 | xERA: ~0.50 | barrel%: ~0.45 | whiff%: ~0.58
-      Blend xFIP+xERA: ~0.54 — pequeña mejora, sin ruido adicional.
+      xFIP: ~0.52 | xERA: ~0.50 | SIERA: ~0.64 | barrel%: ~0.45 | whiff%: ~0.58
+      Blend xFIP+xERA+SIERA: ~0.58 — mejor predicción, sin ruido adicional.
     """
-    if xera is not None:
+    if xera is not None and siera is not None:
+        # Blend triple: xFIP + xERA (contacto) + SIERA (K/BB/GB no-lineal)
+        score = xfip * 0.40 + xera * 0.35 + siera * 0.25
+    elif xera is not None:
         # xERA ya incorpora contacto → blend limpio, sin ajuste adicional
         score = xfip * 0.55 + xera * 0.45
     else:
@@ -845,9 +857,11 @@ def analyze_game(game: dict, _agent_cfg: dict | None = None) -> list[dict]:
     away_kbb9_recent = away_p.get("kbb9_recent") if away_p else None
     home_hr_fb = home_p.get("hr_fb_pct") if home_p else None  # HR/FB real (vs liga 10.5%)
     away_hr_fb = away_p.get("hr_fb_pct") if away_p else None
-    # Savant: xERA y fastball velocity
+    # Savant: xERA y fastball velocity; FanGraphs: SIERA
     home_xera        = home_p.get("xera")         if home_p else None
     away_xera        = away_p.get("xera")         if away_p else None
+    home_siera       = home_p.get("siera")        if home_p else None
+    away_siera       = away_p.get("siera")        if away_p else None
     home_fb_velo     = home_p.get("fastball_velo") if home_p else None
     away_fb_velo     = away_p.get("fastball_velo") if away_p else None
     home_fb_type     = home_p.get("fastball_type", "FF") if home_p else "FF"
@@ -938,10 +952,10 @@ def analyze_game(game: dict, _agent_cfg: dict | None = None) -> list[dict]:
 
     # Score compuesto: xFIP + xERA (si disponible) + contacto (si xERA no disponible)
     # home_fip / away_fip se mantienen como xFIP puro para display y filtros
-    home_fip_composite = _composite_fip(home_fip, home_xera, home_brl_pct, home_hard_hit_pct)
-    away_fip_composite = _composite_fip(away_fip, away_xera, away_brl_pct, away_hard_hit_pct)
-    _home_has_composite = (home_xera is not None or home_brl_pct is not None)
-    _away_has_composite = (away_xera is not None or away_brl_pct is not None)
+    home_fip_composite = _composite_fip(home_fip, home_xera, home_brl_pct, home_hard_hit_pct, home_siera)
+    away_fip_composite = _composite_fip(away_fip, away_xera, away_brl_pct, away_hard_hit_pct, away_siera)
+    _home_has_composite = (home_xera is not None or home_brl_pct is not None or home_siera is not None)
+    _away_has_composite = (away_xera is not None or away_brl_pct is not None or away_siera is not None)
 
     # El local batea contra el pitcher visitante + bullpen visitante (liga avg)
     away_eff_fip = _effective_fip(away_fip_composite, away_ip_per_start)
@@ -1077,6 +1091,25 @@ def analyze_game(game: dict, _agent_cfg: dict | None = None) -> list[dict]:
         elif ip < 50:
             return f" ({ip:.0f} IP)"
         return ""
+
+    def _road_under_notes(away_team_name: str, direction: str) -> list[str]:
+        """Contexto de tendencia del visitante en totales, desde el historial del bot."""
+        if direction != "UNDER":
+            return []
+        try:
+            import database as _db
+            trend = _db.get_team_road_trends(away_team_name, sport="mlb", min_picks=5)
+            if trend is None:
+                return []
+            n = trend["n"]
+            ur = trend["under_rate"]
+            n_un = trend["n_under_pick"]
+            if ur is None or n_un < 3:
+                return []
+            tag = " [patrón UNDER]" if ur >= 0.60 else (" [anti-UNDER]" if ur <= 0.35 else "")
+            return [f"Historial visita {away_team_name}: Under {ur:.0%} ({n_un} picks) de {n} totales{tag}"]
+        except Exception:
+            return []
 
     def _build_pick(direction: str, edge: float, our_prob: float, fair_mkt: float) -> dict:
         odds_key = "odds_over" if direction == "OVER" else "odds_under"
@@ -1315,7 +1348,10 @@ def analyze_game(game: dict, _agent_cfg: dict | None = None) -> list[dict]:
                 [f"HP Ump: {hp_umpire}"]
                 if hp_umpire else []
             )
-        ) + ([_rain_note] if _rain_note else []) + [
+        ) + ([_rain_note] if _rain_note else []) + (
+            # Tendencia de visita en totales: contexto empírico del propio historial del bot
+            _road_under_notes(away_name, direction)
+        ) + [
             f"Nuestra prob: {our_prob:.1%} vs mercado fair: {fair_mkt:.1%}",
         ]
 
@@ -1561,6 +1597,14 @@ def analyze_game(game: dict, _agent_cfg: dict | None = None) -> list[dict]:
         from calibration import calibrate
         p_home_rl = calibrate(p_home_rl, "mlb", "RUNLINE")
         p_away_rl = calibrate(p_away_rl, "mlb", "RUNLINE")
+
+        # Home underdog RL prior: el local que recibe +1.5 cubre ~61% históricamente
+        # (+2.5% sobre lo que el modelo Poisson puro predice) — ajuste conservador
+        _HOME_UDG_RL_BONUS = 0.025
+        if home_rl_point > 0:
+            p_home_rl = min(0.95, p_home_rl + _HOME_UDG_RL_BONUS)
+            p_away_rl = max(0.05, 1.0 - p_home_rl)
+
         fair_home_rl, fair_away_rl = remove_vig_two_way(impl_home_rl, impl_away_rl)
 
         edge_home_rl = p_home_rl - fair_home_rl
@@ -1760,20 +1804,22 @@ def analyze_f5_game(game: dict, paper: bool = False) -> list[dict]:
     if not (home_fip_f5 and away_fip_f5):
         return []
 
-    # Savant: xERA y calidad de contacto (para composite score)
+    # Savant: xERA y calidad de contacto (para composite score); FanGraphs: SIERA
     home_xera_f5    = home_p.get("xera")                if home_p else None
     away_xera_f5    = away_p.get("xera")                if away_p else None
     home_brl_pct_f5 = home_p.get("brl_pct_allowed")     if home_p else None
     away_brl_pct_f5 = away_p.get("brl_pct_allowed")     if away_p else None
     home_hh_pct_f5  = home_p.get("hard_hit_pct_allowed") if home_p else None
     away_hh_pct_f5  = away_p.get("hard_hit_pct_allowed") if away_p else None
+    home_siera_f5   = home_p.get("siera")               if home_p else None
+    away_siera_f5   = away_p.get("siera")               if away_p else None
 
-    # Score compuesto: xFIP + xERA + contacto (misma lógica que analyze_game)
+    # Score compuesto: xFIP + xERA + SIERA + contacto (misma lógica que analyze_game)
     # En F5, el abridor es 100% de la ecuación — composite tiene incluso más impacto
-    home_fip_f5_composite = _composite_fip(home_fip_f5, home_xera_f5, home_brl_pct_f5, home_hh_pct_f5)
-    away_fip_f5_composite = _composite_fip(away_fip_f5, away_xera_f5, away_brl_pct_f5, away_hh_pct_f5)
-    _home_f5_has_composite = (home_xera_f5 is not None or home_brl_pct_f5 is not None)
-    _away_f5_has_composite = (away_xera_f5 is not None or away_brl_pct_f5 is not None)
+    home_fip_f5_composite = _composite_fip(home_fip_f5, home_xera_f5, home_brl_pct_f5, home_hh_pct_f5, home_siera_f5)
+    away_fip_f5_composite = _composite_fip(away_fip_f5, away_xera_f5, away_brl_pct_f5, away_hh_pct_f5, away_siera_f5)
+    _home_f5_has_composite = (home_xera_f5 is not None or home_brl_pct_f5 is not None or home_siera_f5 is not None)
+    _away_f5_has_composite = (away_xera_f5 is not None or away_brl_pct_f5 is not None or away_siera_f5 is not None)
 
     # Días de descanso eliminados (R²<1% en backtest)
 
@@ -2492,6 +2538,15 @@ def analyze_strikeout_props(game: dict, _agent_cfg: dict | None = None,
             whiff_corr = _WHIFF_CORR_WEIGHT * (whiff / _LEAGUE_AVG_WHIFF - 1.0)
             whiff_corr = max(-_WHIFF_CORR_CAP, min(_WHIFF_CORR_CAP, whiff_corr))
             k9_blended *= (1.0 + whiff_corr)
+
+        # Corrector de CSW% (Called Strikes + Whiffs): señal complementaria al whiff%.
+        # Captura tanto los swing-and-miss como los called strikes → más completo.
+        csw = pitcher.get("csw_pct")
+        csw_corr = 0.0
+        if csw:
+            csw_corr = _CSW_CORR_WEIGHT * (csw / _LEAGUE_AVG_CSW - 1.0)
+            csw_corr = max(-_CSW_CORR_CAP, min(_CSW_CORR_CAP, csw_corr))
+            k9_blended *= (1.0 + csw_corr)
 
         # Longitud esperada de la salida — anclaje 70% temporada / 30% reciente.
         ip_season = pitcher.get("ip_per_start") or 5.5

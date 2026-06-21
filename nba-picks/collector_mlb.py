@@ -2079,6 +2079,127 @@ def get_savant_whiff(season: int | None = None) -> dict[int, float]:
     return result
 
 
+def get_savant_csw(season: int | None = None) -> dict[int, float]:
+    """
+    CSW% (Called Strikes + Whiffs / Total Pitches) por pitcher desde Baseball Savant.
+    UNA request por día — cachea diariamente.
+
+    CSW% captura tanto swing-and-miss como called strikes → más completo que whiff% solo.
+    Estabilidad año a año: r≈0.72. Usado como corrector secundario del K/9 en K-props.
+
+    Retorna {player_id: csw_pct} (porcentaje, ej. 29.3).
+    """
+    yr    = season or date.today().year
+    cache = _load_daily_cache()
+    ck    = f"savant_csw_{yr}"
+    if ck in cache:
+        return {int(k): v for k, v in cache[ck].items()}
+
+    try:
+        r = requests.get("https://baseballsavant.mlb.com/leaderboard/custom", params={
+            "year": yr, "type": "pitcher", "min": "10",
+            "selections": "csw_rate", "csv": "true",
+        }, headers={"User-Agent": "Mozilla/5.0"}, timeout=25)
+        r.raise_for_status()
+    except Exception as e:
+        print(f"  [WARN] Savant CSW fetch error: {e}")
+        return {}
+
+    import csv as _csv
+    result: dict[int, float] = {}
+    try:
+        text   = r.content.decode("utf-8-sig")
+        reader = _csv.DictReader(text.strip().splitlines())
+        for row in reader:
+            try:
+                pid = int(row.get("player_id", "").strip())
+                # Savant puede retornar "csw_rate" o "csw_percent" según la versión
+                csw_raw = row.get("csw_rate") or row.get("csw_percent") or ""
+                if not csw_raw.strip():
+                    continue
+                csw = float(csw_raw.strip())
+                # Savant a veces retorna como decimal (0.293) en vez de porcentaje (29.3)
+                if csw < 1.0:
+                    csw *= 100
+                result[pid] = round(csw, 1)
+            except (ValueError, TypeError):
+                continue
+    except Exception as e:
+        print(f"  [WARN] Savant CSW parse error: {e}")
+        return {}
+
+    cache[ck] = {str(k): v for k, v in result.items()}
+    _save_daily_cache(cache)
+    return result
+
+
+def get_fangraphs_siera(season: int | None = None) -> dict[str, float]:
+    """
+    SIERA (Skill-Interactive ERA) por pitcher desde FanGraphs leaderboard.
+    UNA request por día — cachea diariamente.
+
+    SIERA modela K%, BB% y GB% de forma no-lineal → r≈0.64 con ERA futura
+    (vs xFIP r≈0.57). Mejor predictor para pitchers con perfiles extremos de K o GB.
+
+    Retorna {nombre_normalizado: siera} — matching por nombre porque FanGraphs
+    usa player IDs propios (no MLBAM). Normalización: lowercase, sin acentos, strip.
+    """
+    yr    = season or date.today().year
+    cache = _load_daily_cache()
+    ck    = f"fg_siera_{yr}"
+    if ck in cache:
+        return cache[ck]
+
+    try:
+        r = requests.get(
+            "https://www.fangraphs.com/api/leaders/major-league/data",
+            params={
+                "pos": "p", "stats": "pit", "lg": "all",
+                "season": yr, "season1": yr,
+                "ind": "0", "type": "8",   # type=8 → advanced pitching (incluye SIERA)
+                "pageitems": "99999", "pagenum": "1",
+            },
+            headers={
+                "User-Agent": "Mozilla/5.0",
+                "Referer": "https://www.fangraphs.com/leaders/major-league",
+            },
+            timeout=25,
+        )
+        r.raise_for_status()
+        data = r.json()
+    except Exception as e:
+        print(f"  [WARN] FanGraphs SIERA fetch error: {e}")
+        return {}
+
+    import unicodedata
+
+    def _normalize(name: str) -> str:
+        nfkd = unicodedata.normalize("NFKD", name)
+        return "".join(c for c in nfkd if not unicodedata.combining(c)).lower().strip()
+
+    result: dict[str, float] = {}
+    try:
+        rows = data.get("data", [])
+        for row in rows:
+            name_raw = row.get("PlayerName") or row.get("Name") or ""
+            siera_raw = row.get("SIERA") or row.get("siera")
+            if not name_raw or siera_raw is None:
+                continue
+            try:
+                siera_val = float(siera_raw)
+                result[_normalize(str(name_raw))] = round(siera_val, 2)
+            except (ValueError, TypeError):
+                continue
+    except Exception as e:
+        print(f"  [WARN] FanGraphs SIERA parse error: {e}")
+        return {}
+
+    if result:
+        cache[ck] = result
+        _save_daily_cache(cache)
+    return result
+
+
 def get_pitcher_k_splits(pitcher_id: int, season: int | None = None) -> dict | None:
     """
     Splits K% del pitcher vs zurdos y vs diestros (MLB Stats API, gratis).
@@ -2899,6 +3020,22 @@ def get_todays_mlb_games() -> list[dict]:
     if savant_whiff_map:
         print(f"  [SAVANT] whiff% disponible para {len(savant_whiff_map)} pitchers")
 
+    # Savant CSW% — corrector secundario del K/9 (called strikes + whiffs)
+    savant_csw_map = get_savant_csw()
+    if savant_csw_map:
+        print(f"  [SAVANT] CSW% disponible para {len(savant_csw_map)} pitchers")
+
+    # FanGraphs SIERA — predictor de ERA futura más completo que xFIP solo
+    import unicodedata as _ud
+
+    def _norm_name(n: str) -> str:
+        nfkd = _ud.normalize("NFKD", n)
+        return "".join(c for c in nfkd if not _ud.combining(c)).lower().strip()
+
+    fg_siera_map = get_fangraphs_siera()
+    if fg_siera_map:
+        print(f"  [FANGRAPHS] SIERA disponible para {len(fg_siera_map)} pitchers")
+
     # Savant contacto — barrel% y hard_hit% permitidos (señal de calidad de contacto)
     savant_contact_map = get_savant_pitcher_contact()
     if savant_contact_map:
@@ -3158,14 +3295,23 @@ def get_todays_mlb_games() -> list[dict]:
             home_arsenal, home_savant, home_contact,
         )
 
-        # Señales del nicho K-props: whiff% (Savant bulk) y splits K% L/R (gratis)
+        # Señales del nicho K-props: whiff%, CSW% (Savant bulk) y splits K% L/R (gratis)
+        # SIERA (FanGraphs) para composite FIP — matching por nombre normalizado
         if away_p_dict is not None and away_pitcher_id:
             away_p_dict["whiff_pct"] = savant_whiff_map.get(away_pitcher_id)
+            away_p_dict["csw_pct"]   = savant_csw_map.get(away_pitcher_id)
+            _away_pname = _norm_name(away_p_dict.get("name") or "")
+            if _away_pname and _away_pname in fg_siera_map:
+                away_p_dict["siera"] = fg_siera_map[_away_pname]
             _ks = get_pitcher_k_splits(away_pitcher_id)
             if _ks:
                 away_p_dict.update(_ks)
         if home_p_dict is not None and home_pitcher_id:
             home_p_dict["whiff_pct"] = savant_whiff_map.get(home_pitcher_id)
+            home_p_dict["csw_pct"]   = savant_csw_map.get(home_pitcher_id)
+            _home_pname = _norm_name(home_p_dict.get("name") or "")
+            if _home_pname and _home_pname in fg_siera_map:
+                home_p_dict["siera"] = fg_siera_map[_home_pname]
             _ks = get_pitcher_k_splits(home_pitcher_id)
             if _ks:
                 home_p_dict.update(_ks)
